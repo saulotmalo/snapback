@@ -39,10 +39,12 @@ extern "C" {
 // ─── Paths ─────────────────────────────────────────────────────────────────
 #define CONFIG_PATH "sdmc:/switch/snapback/config.ini"
 #define LOG_PATH    "sdmc:/switch/snapback/log.txt"
+#define STATUS_PATH "sdmc:/switch/snapback/status.json"
+#define RESET_FLAG  "sdmc:/switch/snapback/reset.flag"
 
 // ─── Mode ──────────────────────────────────────────────────────────────────
 typedef enum { MODE_POLLING, MODE_WAKE } RunMode;
-static RunMode g_mode = MODE_POLLING;
+static RunMode g_mode = MODE_WAKE;   // default: reconnect on boot and screen-on only
 
 // ─── Tunables ──────────────────────────────────────────────────────────────
 static int g_polling_interval_sec = 12;
@@ -57,34 +59,34 @@ static char         g_filter_name[64] = {};
 static FILE* g_log      = nullptr;
 static int   g_log_lines = 0;
 static const int LOG_ROTATE_LINES = 500;
+static Mutex g_log_mutex;   // the power-state thread logs too
 
+// The log is opened, appended and closed for every line so other programs
+// (DBI's FTP, the config app) can read it while the module runs; v1.3 kept it
+// open and it could not be read remotely. Lines are rare, so the cost is low.
 static void log_open() {
     mkdir("sdmc:/switch", 0777);
     mkdir("sdmc:/switch/snapback", 0777);
-    g_log = fopen(LOG_PATH, "w");
+    FILE* f = fopen(LOG_PATH, "w");     // fresh log each boot
+    if (f) fclose(f);
+    g_log = f ? (FILE*)1 : nullptr;     // non-null = logging enabled
     g_log_lines = 0;
-}
-
-static void log_rotate() {
-    if (!g_log) return;
-    fclose(g_log);
-    g_log = fopen(LOG_PATH, "w");
-    g_log_lines = 0;
-    if (g_log) {
-        fprintf(g_log, "[log] rotated\n");
-        fflush(g_log);
-    }
 }
 
 static void log_print(const char* fmt, ...) {
     if (!g_log) return;
-    if (g_log_lines >= LOG_ROTATE_LINES) log_rotate();
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
-    va_end(ap);
-    fflush(g_log);
-    g_log_lines++;
+    mutexLock(&g_log_mutex);
+    FILE* f = fopen(LOG_PATH, g_log_lines >= LOG_ROTATE_LINES ? "w" : "a");
+    if (f) {
+        if (g_log_lines >= LOG_ROTATE_LINES) { fprintf(f, "[log] rotated\n"); g_log_lines = 0; }
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(f, fmt, ap);
+        va_end(ap);
+        fclose(f);
+        g_log_lines++;
+    }
+    mutexUnlock(&g_log_mutex);
 }
 
 // ─── Address helpers ───────────────────────────────────────────────────────
@@ -123,7 +125,7 @@ static void trim(char* s) {
 static void load_config() {
     FILE* f = fopen(CONFIG_PATH, "r");
     if (!f) {
-        log_print("[cfg] No config.ini — using defaults (polling mode)\n");
+        log_print("[cfg] No config.ini — using defaults (wake mode)\n");
         return;
     }
     char line[256];
@@ -168,16 +170,101 @@ static void load_config() {
 }
 
 // ─── Bluetooth session ─────────────────────────────────────────────────────
-static void bt_open() {
+// Services are opened lazily and held across polling cycles. They are only
+// torn down on explicit failure-recovery (bt_reset) so we don't churn the
+// service ref-counts thousands of times per day, which over days could leak
+// handles and lock out manual user BT operations.
+static bool g_bt_open = false;
+
+static bool bt_ensure_open() {
+    if (g_bt_open) return true;
     Result rc = btmInitialize();
-    if (R_FAILED(rc)) log_print("[bt] btmInitialize: 0x%08X\n", rc);
+    if (R_FAILED(rc)) {
+        log_print("[bt] btmInitialize: 0x%08X\n", rc);
+        return false;
+    }
     rc = btdrvInitialize();
-    if (R_FAILED(rc)) log_print("[bt] btdrvInitialize: 0x%08X\n", rc);
+    if (R_FAILED(rc)) {
+        log_print("[bt] btdrvInitialize: 0x%08X\n", rc);
+        btmExit();
+        return false;
+    }
+    g_bt_open = true;
+    return true;
 }
 
-static void bt_close() {
+static void bt_reset() {
+    if (!g_bt_open) return;
     btdrvExit();
     btmExit();
+    g_bt_open = false;
+}
+
+// ─── Status / soft-reset ───────────────────────────────────────────────────
+// Sysmodule writes status.json after every cycle so the config app can show
+// "running / stuck / 60s success rate". reset.flag is checked at the top of
+// every cycle: if present, the file is removed and BT services + counters
+// are wiped — a "soft restart" that doesn't require terminating the process.
+struct AttemptRec { u64 ts_sec; bool success; };
+static AttemptRec g_history[64]   = {};
+static int        g_history_idx   = 0;
+static const char* g_last_result  = "none";
+
+static u64 uptime_sec() {
+    // Switch system tick runs at 19.2 MHz.
+    return armGetSystemTick() / 19'200'000ULL;
+}
+
+static void record_attempt(bool ok, const char* label) {
+    g_history[g_history_idx] = { uptime_sec(), ok };
+    g_history_idx = (g_history_idx + 1) % 64;
+    g_last_result = label;
+}
+
+static void count_window_60s(int* attempts, int* successes) {
+    u64 now = uptime_sec();
+    *attempts = 0;
+    *successes = 0;
+    for (int i = 0; i < 64; i++) {
+        if (g_history[i].ts_sec == 0) continue;
+        if (now - g_history[i].ts_sec > 60) continue;
+        (*attempts)++;
+        if (g_history[i].success) (*successes)++;
+    }
+}
+
+static void write_status(bool screen_on) {
+    int att, succ;
+    count_window_60s(&att, &succ);
+    FILE* f = fopen(STATUS_PATH, "w");
+    if (!f) return;
+    fprintf(f, "{\n");
+    fprintf(f, "  \"version\": \"1.4\",\n");
+    fprintf(f, "  \"mode\": \"%s\",\n", g_mode == MODE_WAKE ? "wake" : "polling");
+    fprintf(f, "  \"screen_on\": %s,\n", screen_on ? "true" : "false");
+    fprintf(f, "  \"bt_open\": %s,\n", g_bt_open ? "true" : "false");
+    fprintf(f, "  \"last_result\": \"%s\",\n", g_last_result);
+    fprintf(f, "  \"attempts_60s\": %d,\n", att);
+    fprintf(f, "  \"successes_60s\": %d,\n", succ);
+    fprintf(f, "  \"uptime_sec\": %llu\n", (unsigned long long)uptime_sec());
+    fprintf(f, "}\n");
+    fclose(f);
+}
+
+static bool check_reset_flag() {
+    FILE* f = fopen(RESET_FLAG, "r");
+    if (!f) return false;
+    fclose(f);
+    remove(RESET_FLAG);
+    return true;
+}
+
+static void apply_soft_reset() {
+    log_print("[main] Soft reset requested via flag\n");
+    bt_reset();
+    memset(g_history, 0, sizeof(g_history));
+    g_history_idx = 0;
+    g_last_result = "reset";
 }
 
 // ─── Bluetooth helpers ─────────────────────────────────────────────────────
@@ -254,9 +341,14 @@ static Result connect_audio_device(const BtdrvAddress& addr) {
     return rc;
 }
 
-// Attempt connection to all candidates that are not already connected.
-// Returns true if all candidates are connected (existing or newly established).
-static bool attempt_all_candidates() {
+// Returns true if every candidate is connected at end of attempt. A
+// `screen_still_on` predicate is consulted before each connect call so that
+// a sleep transition mid-cycle aborts further attempts — this prevents the
+// sysmodule from waking peripherals after the user has put the Switch into
+// rest mode.
+typedef bool (*ScreenCheckFn)();
+
+static bool attempt_all_candidates(ScreenCheckFn screen_still_on) {
     BtdrvAddress candidates[8] = {};
     int n = get_paired_audio_devices(candidates, 8);
     log_print("[main] %d candidate(s)\n", n);
@@ -269,6 +361,10 @@ static bool attempt_all_candidates() {
             log_print("[bt] %s already connected, skipping\n", addr_s);
             continue;
         }
+        if (screen_still_on && !screen_still_on()) {
+            log_print("[main] Aborting: screen turned off mid-cycle\n");
+            return false;
+        }
         Result rc = connect_audio_device(candidates[i]);
         if (R_FAILED(rc)) {
             log_print("[main] Failed 0x%08X\n", rc);
@@ -279,194 +375,176 @@ static bool attempt_all_candidates() {
 }
 
 // ─── Config hot reload ─────────────────────────────────────────────────────
-static void reload_config() {
-    // Reset to defaults before re-reading
-    g_mode                 = MODE_POLLING;
+// Re-read config.ini only when the file changes (checked every heartbeat), so
+// the log is not flooded and the SD card is not hit for nothing.
+static time_t g_cfg_mtime = 0;
+
+static void reload_config_if_changed() {
+    struct stat st;
+    time_t m = (stat(CONFIG_PATH, &st) == 0) ? st.st_mtime : 0;
+    if (m == g_cfg_mtime) return;
+    g_cfg_mtime = m;
+    g_mode                 = MODE_WAKE;
     g_polling_interval_sec = 12;
     g_boot_delay_sec       = 18;
     g_max_retries          = 0;
     g_filter_set           = false;
     memset(&g_filter_addr, 0, sizeof(g_filter_addr));
     memset(g_filter_name,  0, sizeof(g_filter_name));
+    log_print("[cfg] config.ini changed, reloading\n");
     load_config();
 }
 
-// ─── Polling mode ──────────────────────────────────────────────────────────
-static void run_polling() {
-    log_print("[main] Mode: polling (interval=%ds)\n", g_polling_interval_sec);
-    int attempt = 0;
-    bool was_connected = false;
-    bool screen_on = true;
+// ─── Wake detection (no power-module registration) ─────────────────────────
+// v1.2–v1.3.1 registered with PSC as a power module. The console WAITS for
+// every power module before it sleeps, wakes, reboots or powers off, so any
+// delay in this module (Bluetooth, SD, a thread) froze the whole console.
+// v1.4 does not register at all: the console never waits for it, so it cannot
+// block a power transition. It is single-threaded (no concurrent SD access).
+//
+// A "wake" is the backlight going from off to on: the user picked the console
+// up. Background wakes (downloads, sync, notifications) keep the screen off
+// and are ignored. The check is one small lbl call every 2 s while the console
+// is awake; while it sleeps the process is suspended and nothing runs.
+// Bluetooth is only touched in a reconnect burst.
 
-    // Register with PSC to track screen state (optional — falls back gracefully)
-    PscPmModule psc = {};
-    bool psc_ok = false;
-    if (R_SUCCEEDED(pscmInitialize())) {
-        if (R_SUCCEEDED(pscmGetPmModule(&psc, PscPmModuleId_Bluetooth, nullptr, 0, true))) {
-            psc_ok = true;
-            log_print("[psc] Screen-state tracking active\n");
-        } else {
-            pscmExit();
-        }
-    }
+static const int TICK_SEC      = 2;    // screen check period
+static const int HEARTBEAT_SEC = 15;   // status.json refresh while the screen is on
 
-    while (true) {
-        // Drain any pending PSC events to update screen_on state
-        if (psc_ok) {
-            while (R_SUCCEEDED(eventWait(&psc.event, 0))) {
-                PscPmState state; u32 flags;
-                if (R_SUCCEEDED(pscPmModuleGetRequest(&psc, &state, &flags))) {
-                    if (state == PscPmState_Awake || state == PscPmState_ReadyAwaken) {
-                        log_print("[psc] Screen on\n");
-                        screen_on = true;
-                    } else if (state == PscPmState_ReadySleep || state == PscPmState_ReadySleepCritical) {
-                        log_print("[psc] Screen off -- pausing\n");
-                        screen_on = false;
-                    }
-                    pscPmModuleAcknowledge(&psc, state);
-                }
-            }
-        }
+static bool g_lbl_ok  = false;
+static bool g_time_ok = false;
 
-        // If screen is off, wait for it to come back on
-        if (psc_ok && !screen_on) {
-            PscPmState state; u32 flags;
-            if (R_SUCCEEDED(eventWait(&psc.event, UINT64_MAX)) &&
-                R_SUCCEEDED(pscPmModuleGetRequest(&psc, &state, &flags))) {
-                if (state == PscPmState_Awake || state == PscPmState_ReadyAwaken) {
-                    log_print("[psc] Screen on -- resuming\n");
-                    screen_on = true;
-                }
-                pscPmModuleAcknowledge(&psc, state);
-            }
-            continue; // re-check state at top of loop
-        }
-
-        // Hot reload config each cycle
-        reload_config();
-        if (g_mode == MODE_WAKE) {
-            log_print("[main] Config changed to wake mode, switching.\n");
-            if (psc_ok) { pscPmModuleClose(&psc); pscmExit(); }
-            return;
-        }
-
-        attempt++;
-        log_print("[main] -- Attempt %d --\n", attempt);
-
-        bt_open();
-        bool connected = attempt_all_candidates();
-        bt_close();
-
-        if (connected && !was_connected)
-            log_print("[main] Connected\n");
-        was_connected = connected;
-
-        if (g_max_retries > 0 && attempt >= g_max_retries) {
-            log_print("[main] Reached max_retries=%d, stopping.\n", g_max_retries);
-            break;
-        }
-        // When connected: poll infrequently to avoid IPC interference with audio
-        // When disconnected: poll at the configured interval for fast reconnect
-        int sleep_sec = connected ? 30 : g_polling_interval_sec;
-        log_print("[main] Sleeping %ds ...\n", sleep_sec);
-        svcSleepThread((u64)sleep_sec * 1'000'000'000ULL);
-    }
-
-    if (psc_ok) { pscPmModuleClose(&psc); pscmExit(); }
+// Wall-clock seconds (keeps running while the console sleeps), 0 if unknown.
+static u64 wall_sec() {
+    u64 t = 0;
+    if (!g_time_ok || R_FAILED(timeGetCurrentTime(TimeType_Default, &t))) return 0;
+    return t;
 }
 
-// ─── Wake mode ─────────────────────────────────────────────────────────────
-static void run_wake() {
-    log_print("[main] Mode: wake (trigger on screen-on)\n");
+static bool screen_is_on() {
+    if (!g_lbl_ok) return true;                          // cannot tell: assume on
+    LblBacklightSwitchStatus st = LblBacklightSwitchStatus_Disabled;
+    if (R_FAILED(lblGetBacklightSwitchStatus(&st))) return true;
+    return st == LblBacklightSwitchStatus_Enabled || st == LblBacklightSwitchStatus_Enabling;
+}
 
-    Result rc = pscmInitialize();
-    if (R_FAILED(rc)) {
-        log_print("[psc] pscmInitialize failed: 0x%08X\n", rc);
-        // Retry after a delay rather than tight-looping
-        svcSleepThread(30'000'000'000ULL);
-        return;
+static bool g_screen = true;           // last observed screen state
+static bool screen_still_on() { return screen_is_on(); }
+
+// Sleeps up to `sec` seconds in 1 s steps; false as soon as the screen goes off.
+static bool sleep_screen_on(int sec) {
+    for (int i = 0; i < sec; i++) {
+        if (!screen_is_on()) return false;
+        svcSleepThread(1'000'000'000ULL);
     }
+    return screen_is_on();
+}
 
-    PscPmModule psc = {};
-    rc = pscmGetPmModule(&psc, PscPmModuleId_Bluetooth, nullptr, 0, true);
-    if (R_FAILED(rc)) {
-        log_print("[psc] pscmGetPmModule failed: 0x%08X, retrying later\n", rc);
-        pscmExit();
-        svcSleepThread(30'000'000'000ULL);
-        return;
+// Only one audio device can be connected at a time: "connected" = any is.
+static bool any_connected_now() {
+    BtdrvAddress c[8] = {};
+    int n = get_paired_audio_devices(c, 8);
+    for (int i = 0; i < n; i++) if (is_audio_connected(c[i])) return true;
+    return false;
+}
+
+// One reconnect burst: a few tries a few seconds apart, then STOP until the
+// next trigger. Aborts as soon as the screen goes off. Bluetooth services are
+// released at the end so nothing is held between bursts.
+static bool reconnect_burst(const char* why, int tries) {
+    log_print("[main] Reconnect (%s), up to %d tr%s\n", why, tries, tries == 1 ? "y" : "ies");
+    bool ok = false;
+    for (int i = 0; i < tries && !ok; i++) {
+        if (i && !sleep_screen_on(8)) break;
+        if (!screen_is_on()) break;
+        if (!bt_ensure_open()) { record_attempt(false, "bt_init_fail"); write_status(true); continue; }
+        if (any_connected_now()) { ok = true; record_attempt(true, "already_connected"); break; }
+        attempt_all_candidates(screen_still_on);
+        ok = sleep_screen_on(6) && any_connected_now();
+        record_attempt(ok, ok ? "ok" : "fail");
+        write_status(true);
     }
-    log_print("[psc] PSC module registered\n");
-
-    // Do one attempt on entry too
-    log_print("[main] Initial attempt\n");
-    bt_open();
-    attempt_all_candidates();
-    bt_close();
-
-    while (true) {
-        // Wait for a power state change event (timeout every 30s to check config)
-        rc = eventWait(&psc.event, 30'000'000'000ULL);
-        if (R_FAILED(rc)) {
-            // Timeout or error — check if config changed, then loop
-            reload_config();
-            if (g_mode != MODE_WAKE) {
-                log_print("[main] Config changed away from wake mode\n");
-                break;
-            }
-            continue;
-        }
-
-        PscPmState state;
-        u32 flags;
-        rc = pscPmModuleGetRequest(&psc, &state, &flags);
-        if (R_FAILED(rc)) {
-            log_print("[psc] GetRequest failed: 0x%08X\n", rc);
-            pscPmModuleAcknowledge(&psc, state);
-            continue;
-        }
-
-        log_print("[psc] State change: %u\n", (u32)state);
-
-        if (state == PscPmState_Awake || state == PscPmState_ReadyAwaken) {
-            log_print("[main] Woke up -- attempting reconnect\n");
-            // Brief delay to let BT stack settle after wake
-            svcSleepThread(3'000'000'000ULL);
-            bt_open();
-            attempt_all_candidates();
-            bt_close();
-        }
-
-        pscPmModuleAcknowledge(&psc, state);
-    }
-
-    pscPmModuleClose(&psc);
-    pscmExit();
+    bt_reset();
+    if (!screen_is_on()) { g_last_result = "aborted_screen_off"; log_print("[main] Stopped: screen went off\n"); }
+    else log_print("[main] %s\n", ok ? "Connected" : "Not connected, giving up until next wake");
+    write_status(screen_is_on());
+    return ok;
 }
 
 // ─── Entry point ───────────────────────────────────────────────────────────
+// Modes (config.ini "mode"):
+//   wake    : reconnect at boot and each time the screen turns on, then stop.
+//   polling : the same, plus one try every polling_interval s while the
+//             screen is on (300 s once connected).
 int main(int, char**) {
     Result rc = fsInitialize();
     if (R_FAILED(rc)) return 1;
     fsdevMountSdmc();
+    mutexInit(&g_log_mutex);
     log_open();
 
     log_print("==============================================\n");
-    log_print("  snapback v1.1  (%s %s)\n", __DATE__, __TIME__);
+    log_print("  snapback v1.4  (%s %s)\n", __DATE__, __TIME__);
+    log_print("  no power-module registration, single thread\n");
     log_print("==============================================\n");
 
-    load_config();
+    reload_config_if_changed();
+    g_lbl_ok  = R_SUCCEEDED(lblInitialize());
+    g_time_ok = R_SUCCEEDED(timeInitialize());
+    log_print("[main] Screen detection %s\n", g_lbl_ok ? "on (lbl)" : "UNAVAILABLE: only boot reconnect");
 
     log_print("[main] Boot delay %ds ...\n", g_boot_delay_sec);
     svcSleepThread((u64)g_boot_delay_sec * 1'000'000'000ULL);
 
+    g_screen = screen_is_on();
+    if (g_screen) reconnect_burst("boot", g_max_retries > 0 ? g_max_retries : 3);
+    g_screen = screen_is_on();
+
+    u64 last_tick     = armGetSystemTick();
+    u64 last_wall     = wall_sec();
+    u64 next_poll     = uptime_sec() + g_polling_interval_sec;
+    u64 next_status   = 0;
+
     while (true) {
-        if (g_mode == MODE_WAKE)
-            run_wake();
-        else
-            run_polling();
+        // Measure the gap across this wait only: our own pauses inside a
+        // reconnect burst must not look like the console having slept.
+        last_tick = armGetSystemTick();
+        last_wall = wall_sec();
+        svcSleepThread((u64)TICK_SEC * 1'000'000'000ULL);
+
+        // A long gap in either clock means the process was suspended: the
+        // console slept. A short sleep can start and end between two checks,
+        // so the screen alone may never be seen off; the gap catches that.
+        u64 now_tick = armGetSystemTick();
+        u64 now_wall = wall_sec();
+        u64 gap_tick = (now_tick - last_tick) / 19'200'000ULL;
+        u64 gap_wall = (now_wall && last_wall && now_wall > last_wall) ? now_wall - last_wall : 0;
+        u64 gap = gap_tick > gap_wall ? gap_tick : gap_wall;
+        bool resumed = gap > (u64)TICK_SEC + 5;
+        if (resumed) log_print("[main] Resumed after ~%llus suspended\n", (unsigned long long)gap);
+
+        bool on = screen_is_on();
+        bool woke = on && (!g_screen || resumed);   // screen off->on, or slept and screen on now
+        if (on != g_screen) log_print("[main] Screen %s\n", on ? "ON" : "off");
+        g_screen = on;
+        {
+            if (woke) {
+                // Let Bluetooth settle after wake, and make sure it is a real wake.
+                if (sleep_screen_on(3)) reconnect_burst("wake", g_max_retries > 0 ? g_max_retries : 3);
+                next_poll = uptime_sec() + g_polling_interval_sec;
+            }
+        }
+        if (!g_screen) continue;       // screen off: no SD, no Bluetooth, nothing
+
+        reload_config_if_changed();
+        if (check_reset_flag()) { apply_soft_reset(); reconnect_burst("soft reset", 3); }
+
+        if (g_mode == MODE_POLLING && uptime_sec() >= next_poll) {
+            bool ok = reconnect_burst("poll", 1);
+            int iv = g_polling_interval_sec < 5 ? 5 : g_polling_interval_sec;
+            next_poll = uptime_sec() + (ok ? 300 : iv);
+        }
+        if (uptime_sec() >= next_status) { write_status(true); next_status = uptime_sec() + HEARTBEAT_SEC; }
     }
-    if (g_log) fclose(g_log);
-    fsdevUnmountAll();
-    fsExit();
     return 0;
 }

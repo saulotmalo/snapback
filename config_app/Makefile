@@ -18,7 +18,7 @@ ROMFS    :=
 
 APP_TITLE   := SnapBack
 APP_AUTHOR  := saulotmalo
-APP_VERSION := 1.1.0
+APP_VERSION := 1.4.0
 APP_ICON    := $(TOPDIR)/icon.jpg
 
 export APP_TITLE APP_AUTHOR APP_VERSION APP_ICON

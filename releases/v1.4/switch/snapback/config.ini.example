@@ -1,0 +1,27 @@
+# SnapBack config
+# Location: sdmc:/switch/snapback/config.ini
+# (the SnapBack config app writes this for you)
+
+# ─── Target device (optional) ─────────────────────────────────
+# If omitted, tries all paired audio devices.
+# address = AA:BB:CC:DD:EE:FF
+# name    = My AirPods Pro
+
+# ─── Mode ─────────────────────────────────────────────────────
+# wake     - reconnect at boot and each time you wake the console
+#            (screen turns on), then stop. No polling. (default)
+# polling  - the same, plus one try every polling_interval seconds
+#            while the screen is on (every 300 s once connected)
+mode = wake
+
+# ─── Polling interval ─────────────────────────────────────────
+# Seconds between tries, polling mode only.
+polling_interval = 12
+
+# ─── Boot delay ───────────────────────────────────────────────
+# Seconds to wait after boot before the first attempt.
+boot_delay = 18
+
+# ─── Tries per wake ───────────────────────────────────────────
+# Connection tries after boot / each wake. 0 = default (3).
+max_retries = 0
