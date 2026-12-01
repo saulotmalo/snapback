@@ -17,24 +17,45 @@ struct Ev { u64 at; const char* what; };
 static std::vector<Ev> bt_calls;           // every connection request, with time
 static u64 END = 0;
 static int phase_fail = 0;
+static bool preset_tick = false;             // SIM_CLOCK=tick: clock.txt already says tick
 
 static bool screen_on_now();
 void mutexInit(Mutex*){} void mutexLock(Mutex*){} void mutexUnlock(Mutex*){}
 Result fsInitialize(){return 0;} int fsdevMountSdmc(){return 0;}
-static u64 tick_ns = 0;                                    // pauses while asleep (worst case)
+static u64 tick_ns = 0;
+static bool tick_runs_in_sleep = false;                    // SIM_TICK=run; default: pauses (worst case)
 u64 armGetSystemTick(){ return tick_ns / 1000 * 192 / 10; }   // 19.2 MHz
-Result timeInitialize(){ return 0; }
-Result timeGetCurrentTime(TimeType, u64* t){ *t = 1795000000ULL + t_ns / 1000000000ULL; return 0; }
+// Service sessions: btm and time are scarce, so track how they are held.
+static int  btm_open = 0, btm_opens = 0, setsys_open = 0;
+static bool time_open = false; static int time_inits = 0, time_reads_closed = 0;
+Result timeInitialize(){ time_open = true; time_inits++; return 0; }
+void timeExit(){ time_open = false; }
+Result timeGetCurrentTime(TimeType, u64* t){ if (!time_open) time_reads_closed++; *t = 1795000000ULL + t_ns / 1000000000ULL; return 0; }
 static void advance(u64 ns);
-void svcSleepThread(uint64_t ns){ advance(ns); }
-Result btmInitialize(){return 0;} void btmExit(){} Result btdrvInitialize(){return 0;} void btdrvExit(){}
+static int btm_held_while_waiting = 0;
+void svcSleepThread(uint64_t ns){ if (btm_open || setsys_open) btm_held_while_waiting++; advance(ns); }
+Result btmInitialize(){ btm_open++; btm_opens++; return 0; } void btmExit(){ btm_open--; }
+Result btdrvInitialize(){return 0;} void btdrvExit(){}
 static const BtdrvAddress POD = {{0xAA,0xBB,0xCC,0xDD,0xEE,0x01}};
+static const BtdrvAddress JOYCON = {{0x11,0x22,0x33,0x44,0x55,0x66}};
+static bool setsys_fails = false;                          // SIM_SETSYS=fail: exercise the btm fallback
+static std::vector<std::string> connected_to;
+Result setsysInitialize(){ setsys_open++; return 0; } void setsysExit(){ setsys_open--; }
+bool hosversionAtLeast(u8 a, u8, u8){ return a <= 18; }
+Result setsysGetBluetoothDevicesSettings(s32* total, SetSysBluetoothDevicesSettings* d, s32){
+    if (setsys_fails) return 1;
+    d[0] = {}; d[0].addr = JOYCON; strcpy(d[0].name2, "Joy-Con (L)");                 // CoD 0x002508: Peripheral
+    d[0].class_of_device = {{0x08,0x25,0x00}};
+    d[1] = {}; d[1].addr = POD;    strcpy(d[1].name2, "AirPods");                     // CoD 0x240404: Audio/Video
+    d[1].class_of_device = {{0x04,0x04,0x24}};
+    *total = 2; return 0; }
 Result btmGetDeviceInfo(BtmProfile, BtmDeviceInfoV13* d, s32, s32* total){ d[0].addr = POD; strcpy(d[0].name,"AirPods"); *total = 1; return 0; }
 Result btmLegacyGetDeviceInfo(BtmDeviceInfoList*){ return 1; }
 Result btmGetDeviceCondition(BtmProfile, BtmConnectedDeviceV13* c, s32, s32* total){
     if (airpods_connected) { c[0].address = POD; *total = 1; } else *total = 0; return 0; }
 Result btmLegacyGetDeviceCondition(BtmDeviceCondition*){ return 1; }
-Result btdrvOpenAudioConnection(BtdrvAddress){
+Result btdrvOpenAudioConnection(BtdrvAddress a){
+    if (memcmp(a.address, POD.address, 6) != 0) connected_to.push_back("other");
     if (asleep) { fprintf(stderr, "FAIL: Bluetooth call while the console sleeps at t=%llus\n", (unsigned long long)(t_ns/S)); phase_fail++; }
     bt_calls.push_back({t_ns, "connect"});
     if (airpods_available) connect_ready_at = t_ns + 2*S;
@@ -71,7 +92,7 @@ static void advance(u64 ns){
     u64 target = t_ns + ns;
     while (t_ns < target) {
         u64 step = S/10 < target - t_ns ? S/10 : target - t_ns;
-        t_ns += step; if (!asleep) tick_ns += step;
+        t_ns += step; if (!asleep || tick_runs_in_sleep) tick_ns += step;
         u64 s = t_ns / S;
         // environment
         airpods_available = (s >= 120 && s < 2100) || s >= 2110;
@@ -84,7 +105,7 @@ static void advance(u64 ns){
         if (t_ns >= END) { report(); exit(phase_fail ? 1 : 0); }
     }
     // a suspended process does not wake up until the console does
-    while (asleep) { t_ns += S; u64 s = t_ns / S;
+    while (asleep) { t_ns += S; if (tick_runs_in_sleep) tick_ns += S; u64 s = t_ns / S;
         if (!((s >= 300 && s < 1800 && !(s >= 900 && s < 960)) || (s >= 2400 && s < 2460))) asleep = false; }
 }
 static int calls_between(u64 a, u64 b){ int n=0; for (auto& c: bt_calls) if (c.at >= a*S && c.at < b*S) n++; return n; }
@@ -107,11 +128,33 @@ static void report(){
         while (fgets(l, sizeof l, f)) { if (strstr(l, "Reconnect (wake)")) wake_bursts++; if (strstr(l, "Reconnect (boot)")) boot_bursts++; } fclose(f); }
     printf("  bursts: boot=%d wake=%d\n", boot_bursts, wake_bursts);
     check("exactly one burst at boot and one per user wake (2), none extra", boot_bursts == 1 && wake_bursts == 2);
+    // v1.5: scarce services
+    check("btm never held while waiting/sleeping (opened per query, closed at once)", btm_held_while_waiting == 0 && btm_open == 0);
+    check(setsys_fails ? "set:sys failing: btm fallback used for the paired list" : "paired list from set:sys",
+          setsys_fails ? btm_opens > 0 : setsys_open == 0);
+    check("only audio devices connected (Joy-Con skipped)", connected_to.empty());
+    char clk[16] = {};
+    if (FILE* f = fopen("sdmc:/switch/snapback/clock.txt", "r")) { fgets(clk, sizeof clk, f); fclose(f); }
+    if (preset_tick) {
+        check("clock.txt=tick at boot: time service never opened", time_inits == 0);
+    } else if (tick_runs_in_sleep) {
+        check("tick runs in sleep: calibrated to tick, time service closed", strncmp(clk, "tick", 4) == 0 && !time_open && time_reads_closed == 0);
+    } else {
+        check("tick stops in sleep: calibrated to wall, time service kept", strncmp(clk, "wall", 4) == 0 && time_open);
+    }
 }
 extern int snap_main(int, char**);
 int main(){
     END = 3000 * S;
-    system("mkdir -p 'sdmc:/switch/snapback' && printf 'address = AA:BB:CC:DD:EE:01\\nmode = wake\\nboot_delay = 18\\n' > 'sdmc:/switch/snapback/config.ini'");
+    const char* e;
+    tick_runs_in_sleep = (e = getenv("SIM_TICK")) && !strcmp(e, "run");
+    setsys_fails       = (e = getenv("SIM_SETSYS")) && !strcmp(e, "fail");
+    preset_tick        = (e = getenv("SIM_CLOCK")) && !strcmp(e, "tick");
+    bool nofilter      = (e = getenv("SIM_FILTER")) && !strcmp(e, "none");
+    system("rm -rf 'sdmc:' && mkdir -p 'sdmc:/switch/snapback'");
+    system(nofilter ? "printf 'mode = wake\\nboot_delay = 18\\n' > 'sdmc:/switch/snapback/config.ini'"
+                    : "printf 'address = AA:BB:CC:DD:EE:01\\nmode = wake\\nboot_delay = 18\\n' > 'sdmc:/switch/snapback/config.ini'");
+    if (preset_tick) system("echo tick > 'sdmc:/switch/snapback/clock.txt'");
     printf("Scripted day:\n"); for (auto& s: script) printf("  %5llus  %s\n", (unsigned long long)s.at, s.what);
     snap_main(0, nullptr);
     return 1;

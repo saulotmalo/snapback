@@ -10,6 +10,7 @@
 - **Wake mode (default):** a few tries right after you turn the screen on, then it stops. No polling, no Bluetooth traffic in between
 - Ignores background wakes (downloads, notifications) while the console sleeps: the screen stays off, so nothing happens
 - Never blocks sleep, wake or shutdown: it does not register as a power module, so the console never waits for it
+- Light on system services: reads your paired devices from the system settings and only opens the scarce Bluetooth manager (btm) for a moment, so it plays nicely with MissionControl and other sysmodules
 - Optional polling mode if you want it to keep retrying while the screen is on
 - Companion config app to select your device, switch mode and see live status
 
@@ -77,11 +78,19 @@ max_retries = 0
 
 The sysmodule writes a log to `sdmc:/switch/snapback/log.txt`: every wake it detected, each connection try and its result. It can be read while the console is running (e.g. over FTP).
 
+`sdmc:/switch/snapback/clock.txt` is written after the first sleep. SnapBack checks once whether the console's internal clock keeps counting while asleep: if it does (`tick`), it stops using the system time service for good; if not (`wall`), it keeps it. Delete the file to measure again.
+
 ---
 
 ## Uninstall / recovery
 
 Delete `atmosphere/contents/420000000000000C/flags/boot2.flag` (or the whole `420000000000000C` folder) from the SD card and reboot.
+
+---
+
+## Credits
+
+- **[masagrator](https://github.com/masagrator)**: review that led to v1.5, which reads the paired list from the system settings instead of btm, opens btm only briefly, and drops the time service when it isn't needed. See also their [BT_Audio-ovl](https://github.com/masagrator/BT_Audio-ovl).
 
 ---
 

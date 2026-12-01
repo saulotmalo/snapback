@@ -1,5 +1,4 @@
-build/main.o: /project/source/main.cpp \
- /opt/devkitpro/libnx/include/switch.h \
+build/main.o: /src/source/main.cpp /opt/devkitpro/libnx/include/switch.h \
  /opt/devkitpro/libnx/include/switch/types.h \
  /opt/devkitpro/libnx/include/switch/result.h \
  /opt/devkitpro/libnx/include/switch/nro.h \

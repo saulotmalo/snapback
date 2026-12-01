@@ -56,9 +56,36 @@ struct AudioDevice {
 
 static Result g_scan_rc = 0;  // last result from scan, for diagnostics
 
-static int scan_paired_audio(AudioDevice* out, int max_out) {
-    int count = 0;
+// Paired audio devices from set:sys (system settings), as in the sysmodule
+// since v1.5: no btm session, which is scarce (credit: masagrator).
+static SetSysBluetoothDevicesSettings g_bt_settings[16];
 
+static int scan_paired_audio_setsys(AudioDevice* out, int max_out) {
+    Result rc = setsysInitialize();
+    if (R_FAILED(rc)) { g_scan_rc = rc; return -1; }
+    s32 total = 0;
+    rc = setsysGetBluetoothDevicesSettings(&total, g_bt_settings, 16);
+    setsysExit();
+    g_scan_rc = rc;
+    if (R_FAILED(rc)) return -1;
+    int count = 0;
+    for (s32 i = 0; i < total && i < 16 && count < max_out; i++) {
+        const SetSysBluetoothDevicesSettings& d = g_bt_settings[i];
+        if ((d.class_of_device.class_of_device[1] & 0x1F) != 0x04) continue;   // Audio/Video only
+        out[count].addr = d.addr;
+        strncpy(out[count].name, hosversionAtLeast(13,0,0) ? d.name2 : d.name.name, sizeof(out[count].name)-1);
+        count++;
+    }
+    return count;
+}
+
+static int scan_paired_audio(AudioDevice* out, int max_out) {
+    int n = scan_paired_audio_setsys(out, max_out);
+    if (n >= 0) return n;
+
+    // Fallback (set:sys failed): btm, opened only for this scan.
+    if (R_FAILED(btmInitialize())) return 0;
+    int count = 0;
     const s32 MAX_DEV = 8;
     BtmDeviceInfoV13 devs[MAX_DEV] = {};
     s32 total = 0;
@@ -70,6 +97,7 @@ static int scan_paired_audio(AudioDevice* out, int max_out) {
             strncpy(out[count].name, devs[i].name, sizeof(out[count].name)-1);
             count++;
         }
+        btmExit();
         return count;
     }
 
@@ -83,6 +111,7 @@ static int scan_paired_audio(AudioDevice* out, int max_out) {
             count++;
         }
     }
+    btmExit();
     return count;
 }
 
@@ -278,7 +307,7 @@ static bool drop_reset_flag() {
 static void screen_no_devices(PadState* pad) {
     clear(); header();
     printf("  \x1b[33mNo paired Bluetooth audio devices found.\x1b[0m\n\n");
-    printf("  btmGetDeviceInfo rc: 0x%08X\n\n", g_scan_rc);
+    printf("  Paired-list scan rc: 0x%08X\n\n", g_scan_rc);
     printf("  1. Go to System Settings\n");
     printf("  2. Bluetooth Audio > Pair Device\n");
     printf("  3. Put your AirPods / Beats in pairing mode\n");
@@ -568,35 +597,17 @@ static void flow_rescan(PadState* pad) {
     printf("  Initialising Bluetooth...\n");
     consoleUpdate(nullptr);
 
-    bool btm_ok = false, btdrv_ok = false;
-    Result rc;
-    rc = btmInitialize();
-    if (R_SUCCEEDED(rc)) btm_ok = true;
-    rc = btdrvInitialize();
-    if (R_SUCCEEDED(rc)) btdrv_ok = true;
-
-    if (!btm_ok && !btdrv_ok) {
-        screen_error(pad, "Could not open btm or btdrv.\n  Is Atmosphere running?");
-        goto cleanup;
-    }
-
     {
         AudioDevice devs[8] = {};
         int n = 0;
 
-        // Retry scan up to 5 times — sysmodule may be briefly holding btm
+        // Retry a few times in case the services are briefly busy.
         for (int try_ = 0; try_ < 5 && n == 0; try_++) {
             if (try_ > 0) {
                 clear(); header();
                 printf("  Scanning... (attempt %d/5)\n", try_ + 1);
                 consoleUpdate(nullptr);
-                if (btdrv_ok) { btdrvExit(); btdrv_ok = false; }
-                if (btm_ok)   { btmExit();   btm_ok   = false; }
                 svcSleepThread(3'000'000'000ULL);
-                rc = btmInitialize();
-                if (R_SUCCEEDED(rc)) btm_ok = true;
-                rc = btdrvInitialize();
-                if (R_SUCCEEDED(rc)) btdrv_ok = true;
             }
             n = scan_paired_audio(devs, 8);
         }
@@ -645,8 +656,7 @@ static void flow_rescan(PadState* pad) {
     }
 
 cleanup:
-    if (btdrv_ok) btdrvExit();
-    if (btm_ok)   btmExit();
+    return;
 }
 
 // ─── Main menu ─────────────────────────────────────────────────────────────

@@ -41,6 +41,7 @@ extern "C" {
 #define LOG_PATH    "sdmc:/switch/snapback/log.txt"
 #define STATUS_PATH "sdmc:/switch/snapback/status.json"
 #define RESET_FLAG  "sdmc:/switch/snapback/reset.flag"
+#define CLOCK_PATH  "sdmc:/switch/snapback/clock.txt"
 
 // ─── Mode ──────────────────────────────────────────────────────────────────
 typedef enum { MODE_POLLING, MODE_WAKE } RunMode;
@@ -170,23 +171,20 @@ static void load_config() {
 }
 
 // ─── Bluetooth session ─────────────────────────────────────────────────────
-// Services are opened lazily and held across polling cycles. They are only
-// torn down on explicit failure-recovery (bt_reset) so we don't churn the
-// service ref-counts thousands of times per day, which over days could leak
-// handles and lock out manual user BT operations.
+// btdrv is opened for a reconnect burst and released at its end (bt_reset).
+//
+// btm is NOT held. It has very few sessions, and the system and other
+// sysmodules (e.g. MissionControl) need them; running out can crash the
+// console. Since v1.5 the paired list comes from set:sys, and btm is opened
+// only for the "is it connected?" query and closed straight after.
+// Thanks to masagrator for pointing this out.
 static bool g_bt_open = false;
 
 static bool bt_ensure_open() {
     if (g_bt_open) return true;
-    Result rc = btmInitialize();
-    if (R_FAILED(rc)) {
-        log_print("[bt] btmInitialize: 0x%08X\n", rc);
-        return false;
-    }
-    rc = btdrvInitialize();
+    Result rc = btdrvInitialize();
     if (R_FAILED(rc)) {
         log_print("[bt] btdrvInitialize: 0x%08X\n", rc);
-        btmExit();
         return false;
     }
     g_bt_open = true;
@@ -196,7 +194,6 @@ static bool bt_ensure_open() {
 static void bt_reset() {
     if (!g_bt_open) return;
     btdrvExit();
-    btmExit();
     g_bt_open = false;
 }
 
@@ -239,7 +236,7 @@ static void write_status(bool screen_on) {
     FILE* f = fopen(STATUS_PATH, "w");
     if (!f) return;
     fprintf(f, "{\n");
-    fprintf(f, "  \"version\": \"1.4\",\n");
+    fprintf(f, "  \"version\": \"1.5\",\n");
     fprintf(f, "  \"mode\": \"%s\",\n", g_mode == MODE_WAKE ? "wake" : "polling");
     fprintf(f, "  \"screen_on\": %s,\n", screen_on ? "true" : "false");
     fprintf(f, "  \"bt_open\": %s,\n", g_bt_open ? "true" : "false");
@@ -268,62 +265,108 @@ static void apply_soft_reset() {
 }
 
 // ─── Bluetooth helpers ─────────────────────────────────────────────────────
-static int get_paired_audio_devices(BtdrvAddress* out, int max_out) {
+static void log_paired(const char* src, int i, const BtdrvAddress& a, const char* name, bool used) {
+    char addr_s[18];
+    addr_to_str(a, addr_s, sizeof(addr_s));
+    log_print("[bt]   %s[%d] = %s  \"%s\"%s\n", src, i, addr_s, name, used ? "" : "  (skipped)");
+}
+
+// Paired list from set:sys (the system settings): no btm session needed.
+// Same approach as masagrator's BT_Audio-ovl. Returns -1 if set:sys failed.
+static SetSysBluetoothDevicesSettings g_bt_settings[16];   // ~10 KB: keep off the stack
+
+static int paired_from_setsys(BtdrvAddress* out, int max_out) {
+    Result rc = setsysInitialize();
+    if (R_FAILED(rc)) { log_print("[bt] setsysInitialize: 0x%08X\n", rc); return -1; }
+    s32 total = 0;
+    rc = setsysGetBluetoothDevicesSettings(&total, g_bt_settings, 16);
+    setsysExit();
+    if (R_FAILED(rc)) { log_print("[bt] setsysGetBluetoothDevicesSettings: 0x%08X\n", rc); return -1; }
+
+    log_print("[bt] set:sys => %d paired device(s)\n", (int)total);
     int count = 0;
-    {
-        const s32 MAX_DEV = 8;
-        BtmDeviceInfoV13 devs[MAX_DEV] = {};
-        s32 total = 0;
-        Result rc = btmGetDeviceInfo(BtmProfile_Audio, devs, MAX_DEV, &total);
-        if (R_SUCCEEDED(rc)) {
-            log_print("[bt] btmGetDeviceInfo(Audio) => %d device(s)\n", (int)total);
-            for (s32 i = 0; i < total && i < MAX_DEV && count < max_out; i++) {
-                char addr_s[18];
-                addr_to_str(devs[i].addr, addr_s, sizeof(addr_s));
-                log_print("[bt]   paired[%d] = %s  \"%s\"\n", (int)i, addr_s, devs[i].name);
-                if (!g_filter_set || addr_eq(devs[i].addr, g_filter_addr))
-                    out[count++] = devs[i].addr;
-            }
-            return count;
-        }
-        log_print("[bt] btmGetDeviceInfo rc=0x%08X, trying legacy\n", rc);
+    for (s32 i = 0; i < total && i < 16; i++) {
+        const SetSysBluetoothDevicesSettings& d = g_bt_settings[i];
+        // Major device class sits in the middle byte of the 24-bit Class of
+        // Device (bits 8-12) whichever byte order is stored. 0x04 = Audio/Video
+        // (headphones, speakers); controllers are 0x05 (Peripheral).
+        bool is_audio = (d.class_of_device.class_of_device[1] & 0x1F) == 0x04;
+        // A device picked in the config app is used whatever its class says.
+        bool use = g_filter_set ? addr_eq(d.addr, g_filter_addr) : is_audio;
+        const char* name = hosversionAtLeast(13,0,0) ? d.name2 : d.name.name;
+        log_paired("paired", (int)i, d.addr, name, use);
+        if (use && count < max_out) out[count++] = d.addr;
     }
-    {
+    return count;
+}
+
+// Fallback for firmware where set:sys fails: the v1.4 btm path, with btm
+// opened only for this call.
+static int paired_from_btm(BtdrvAddress* out, int max_out) {
+    Result rc = btmInitialize();
+    if (R_FAILED(rc)) { log_print("[bt] btmInitialize: 0x%08X\n", rc); return 0; }
+    int count = 0;
+    const s32 MAX_DEV = 8;
+    BtmDeviceInfoV13 devs[MAX_DEV] = {};
+    s32 total = 0;
+    rc = btmGetDeviceInfo(BtmProfile_Audio, devs, MAX_DEV, &total);
+    if (R_SUCCEEDED(rc)) {
+        log_print("[bt] btmGetDeviceInfo(Audio) => %d device(s)\n", (int)total);
+        for (s32 i = 0; i < total && i < MAX_DEV; i++) {
+            bool use = !g_filter_set || addr_eq(devs[i].addr, g_filter_addr);
+            log_paired("btm", (int)i, devs[i].addr, devs[i].name, use);
+            if (use && count < max_out) out[count++] = devs[i].addr;
+        }
+    } else {
+        log_print("[bt] btmGetDeviceInfo rc=0x%08X, trying legacy\n", rc);
         BtmDeviceInfoList list = {};
-        Result rc = btmLegacyGetDeviceInfo(&list);
+        rc = btmLegacyGetDeviceInfo(&list);
         if (R_SUCCEEDED(rc)) {
             log_print("[bt] btmLegacyGetDeviceInfo => %u device(s)\n", list.device_count);
-            for (u32 i = 0; i < list.device_count && count < max_out; i++) {
-                BtdrvAddress a = list.devices[i].addr;
-                char addr_s[18];
-                addr_to_str(a, addr_s, sizeof(addr_s));
-                log_print("[bt]   legacy[%d] = %s\n", (int)i, addr_s);
-                if (!g_filter_set || addr_eq(a, g_filter_addr))
-                    out[count++] = a;
+            for (u32 i = 0; i < list.device_count; i++) {
+                bool use = !g_filter_set || addr_eq(list.devices[i].addr, g_filter_addr);
+                log_paired("legacy", (int)i, list.devices[i].addr, "", use);
+                if (use && count < max_out) out[count++] = list.devices[i].addr;
             }
         } else {
             log_print("[bt] btmLegacyGetDeviceInfo rc=0x%08X\n", rc);
         }
     }
+    btmExit();
     return count;
 }
 
-static bool is_audio_connected(const BtdrvAddress& target) {
+static int get_paired_audio_devices(BtdrvAddress* out, int max_out) {
+    int n = paired_from_setsys(out, max_out);
+    return n >= 0 ? n : paired_from_btm(out, max_out);
+}
+
+// Connected audio devices. This is the one query that still needs btm (no
+// other service reports it), so btm is opened for it and closed at once.
+// Returns -1 if btm could not be opened: the state is then unknown.
+static int get_connected_audio(BtdrvAddress* out, int max_out) {
+    Result rc = btmInitialize();
+    if (R_FAILED(rc)) { log_print("[bt] btmInitialize: 0x%08X\n", rc); return -1; }
+    int n = 0;
     const s32 MAX_DEV = 8;
     BtmConnectedDeviceV13 connected[MAX_DEV] = {};
     s32 total = 0;
-    Result rc = btmGetDeviceCondition(BtmProfile_Audio, connected, MAX_DEV, &total);
+    rc = btmGetDeviceCondition(BtmProfile_Audio, connected, MAX_DEV, &total);
     if (R_SUCCEEDED(rc)) {
-        for (s32 i = 0; i < total && i < MAX_DEV; i++)
-            if (addr_eq(connected[i].address, target)) return true;
-        return false;
+        for (s32 i = 0; i < total && i < MAX_DEV && n < max_out; i++) out[n++] = connected[i].address;
+    } else {
+        BtmDeviceCondition cond = {};
+        rc = btmLegacyGetDeviceCondition(&cond);
+        if (R_SUCCEEDED(rc))
+            for (u32 i = 0; i < cond.v900.connected_count && i < 8 && n < max_out; i++)
+                out[n++] = cond.v900.devices[i].address;
     }
-    BtmDeviceCondition cond = {};
-    rc = btmLegacyGetDeviceCondition(&cond);
-    if (R_SUCCEEDED(rc)) {
-        for (u32 i = 0; i < cond.v900.connected_count && i < 8; i++)
-            if (addr_eq(cond.v900.devices[i].address, target)) return true;
-    }
+    btmExit();
+    return n;
+}
+
+static bool addr_in(const BtdrvAddress& a, const BtdrvAddress* list, int n) {
+    for (int i = 0; i < n; i++) if (addr_eq(a, list[i])) return true;
     return false;
 }
 
@@ -352,10 +395,12 @@ static bool attempt_all_candidates(ScreenCheckFn screen_still_on) {
     BtdrvAddress candidates[8] = {};
     int n = get_paired_audio_devices(candidates, 8);
     log_print("[main] %d candidate(s)\n", n);
+    BtdrvAddress conn[8] = {};
+    int nc = get_connected_audio(conn, 8);      // -1 (unknown): just try them all
 
     bool all_connected = true;
     for (int i = 0; i < n; i++) {
-        if (is_audio_connected(candidates[i])) {
+        if (addr_in(candidates[i], conn, nc)) {
             char addr_s[18];
             addr_to_str(candidates[i], addr_s, sizeof(addr_s));
             log_print("[bt] %s already connected, skipping\n", addr_s);
@@ -421,6 +466,51 @@ static u64 wall_sec() {
     return t;
 }
 
+// ─── Clock calibration (v1.5) ──────────────────────────────────────────────
+// The wall clock (time service) is only here in case the system tick stops
+// while the console sleeps; then a short sleep would go unnoticed. time also
+// has few sessions, so it should not be held without a reason.
+// On the first real sleep, both clocks are compared:
+//   tick kept counting -> tick alone is enough: time is closed for good and
+//                         clock.txt = "tick", so later boots never open it.
+//   tick stopped       -> time is needed: clock.txt = "wall", keep it.
+// Delete clock.txt to measure again.
+typedef enum { CLOCK_UNKNOWN, CLOCK_TICK, CLOCK_WALL } ClockMode;
+static ClockMode g_clock = CLOCK_UNKNOWN;
+
+static ClockMode clock_load() {
+    FILE* f = fopen(CLOCK_PATH, "r");
+    if (!f) return CLOCK_UNKNOWN;
+    char b[16] = {};
+    fgets(b, sizeof(b), f);
+    fclose(f);
+    if (strncmp(b, "tick", 4) == 0) return CLOCK_TICK;
+    if (strncmp(b, "wall", 4) == 0) return CLOCK_WALL;
+    return CLOCK_UNKNOWN;
+}
+
+static void clock_save(ClockMode m) {
+    FILE* f = fopen(CLOCK_PATH, "w");
+    if (f) { fputs(m == CLOCK_TICK ? "tick\n" : "wall\n", f); fclose(f); }
+}
+
+// Called on each resume with both measured gaps (seconds).
+static void clock_calibrate(u64 gap_tick, u64 gap_wall) {
+    if (g_clock != CLOCK_UNKNOWN || !g_time_ok || gap_wall < 30) return;
+    log_print("[clock] Sleep of %llus by wall clock, %llus by tick\n",
+              (unsigned long long)gap_wall, (unsigned long long)gap_tick);
+    if (gap_tick + 3 >= gap_wall) {
+        g_clock = CLOCK_TICK;
+        timeExit();
+        g_time_ok = false;
+        log_print("[clock] Tick keeps counting in sleep: time service closed, not needed\n");
+    } else {
+        g_clock = CLOCK_WALL;
+        log_print("[clock] Tick stops in sleep: keeping the time service\n");
+    }
+    clock_save(g_clock);
+}
+
 static bool screen_is_on() {
     if (!g_lbl_ok) return true;                          // cannot tell: assume on
     LblBacklightSwitchStatus st = LblBacklightSwitchStatus_Disabled;
@@ -442,9 +532,11 @@ static bool sleep_screen_on(int sec) {
 
 // Only one audio device can be connected at a time: "connected" = any is.
 static bool any_connected_now() {
-    BtdrvAddress c[8] = {};
+    BtdrvAddress c[8] = {}, conn[8] = {};
     int n = get_paired_audio_devices(c, 8);
-    for (int i = 0; i < n; i++) if (is_audio_connected(c[i])) return true;
+    if (n == 0) return false;
+    int nc = get_connected_audio(conn, 8);
+    for (int i = 0; i < n; i++) if (addr_in(c[i], conn, nc)) return true;
     return false;
 }
 
@@ -484,13 +576,15 @@ int main(int, char**) {
     log_open();
 
     log_print("==============================================\n");
-    log_print("  snapback v1.4  (%s %s)\n", __DATE__, __TIME__);
-    log_print("  no power-module registration, single thread\n");
+    log_print("  snapback v1.5  (%s %s)\n", __DATE__, __TIME__);
+    log_print("  no power-module registration, single thread, btm not held\n");
     log_print("==============================================\n");
 
     reload_config_if_changed();
     g_lbl_ok  = R_SUCCEEDED(lblInitialize());
-    g_time_ok = R_SUCCEEDED(timeInitialize());
+    g_clock   = clock_load();
+    if (g_clock == CLOCK_TICK) log_print("[clock] Tick survives sleep (clock.txt): time service not used\n");
+    else g_time_ok = R_SUCCEEDED(timeInitialize());
     log_print("[main] Screen detection %s\n", g_lbl_ok ? "on (lbl)" : "UNAVAILABLE: only boot reconnect");
 
     log_print("[main] Boot delay %ds ...\n", g_boot_delay_sec);
@@ -521,7 +615,10 @@ int main(int, char**) {
         u64 gap_wall = (now_wall && last_wall && now_wall > last_wall) ? now_wall - last_wall : 0;
         u64 gap = gap_tick > gap_wall ? gap_tick : gap_wall;
         bool resumed = gap > (u64)TICK_SEC + 5;
-        if (resumed) log_print("[main] Resumed after ~%llus suspended\n", (unsigned long long)gap);
+        if (resumed) {
+            log_print("[main] Resumed after ~%llus suspended\n", (unsigned long long)gap);
+            clock_calibrate(gap_tick, gap_wall);
+        }
 
         bool on = screen_is_on();
         bool woke = on && (!g_screen || resumed);   // screen off->on, or slept and screen on now

@@ -1,4 +1,4 @@
-main.o: /project/config_app/source/main.cpp \
+main.o: /src/config_app/source/main.cpp \
  /opt/devkitpro/libnx/include/switch.h \
  /opt/devkitpro/libnx/include/switch/types.h \
  /opt/devkitpro/libnx/include/switch/result.h \
