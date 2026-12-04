@@ -36,6 +36,21 @@ extern "C" {
     }
 }
 
+// ─── Diagnostic builds ──────────────────────────────────────────────────────
+// make EXTRA_DEFS=-DSNAP_TEST_NOLBL : never opens lbl (display/backlight);
+//   wake is detected only from the clock gap after sleep.
+// make EXTRA_DEFS=-DSNAP_TEST_NOSD  : no SD reads or writes after the boot
+//   reconnect (no log, status, config reload, reset flag, clock.txt).
+// Without either, this is the normal release build.
+#if defined(SNAP_TEST_NOLBL)
+#define SNAP_VERSION "1.5-test-nolbl"
+#elif defined(SNAP_TEST_NOSD)
+#define SNAP_VERSION "1.5-test-nosd"
+#else
+#define SNAP_VERSION "1.5"
+#endif
+static bool g_sd_off = false;   // SNAP_TEST_NOSD: set after the boot reconnect
+
 // ─── Paths ─────────────────────────────────────────────────────────────────
 #define CONFIG_PATH "sdmc:/switch/snapback/config.ini"
 #define LOG_PATH    "sdmc:/switch/snapback/log.txt"
@@ -75,7 +90,7 @@ static void log_open() {
 }
 
 static void log_print(const char* fmt, ...) {
-    if (!g_log) return;
+    if (!g_log || g_sd_off) return;
     mutexLock(&g_log_mutex);
     FILE* f = fopen(LOG_PATH, g_log_lines >= LOG_ROTATE_LINES ? "w" : "a");
     if (f) {
@@ -231,12 +246,13 @@ static void count_window_60s(int* attempts, int* successes) {
 }
 
 static void write_status(bool screen_on) {
+    if (g_sd_off) return;
     int att, succ;
     count_window_60s(&att, &succ);
     FILE* f = fopen(STATUS_PATH, "w");
     if (!f) return;
     fprintf(f, "{\n");
-    fprintf(f, "  \"version\": \"1.5\",\n");
+    fprintf(f, "  \"version\": \"%s\",\n", SNAP_VERSION);
     fprintf(f, "  \"mode\": \"%s\",\n", g_mode == MODE_WAKE ? "wake" : "polling");
     fprintf(f, "  \"screen_on\": %s,\n", screen_on ? "true" : "false");
     fprintf(f, "  \"bt_open\": %s,\n", g_bt_open ? "true" : "false");
@@ -249,6 +265,7 @@ static void write_status(bool screen_on) {
 }
 
 static bool check_reset_flag() {
+    if (g_sd_off) return false;
     FILE* f = fopen(RESET_FLAG, "r");
     if (!f) return false;
     fclose(f);
@@ -425,6 +442,7 @@ static bool attempt_all_candidates(ScreenCheckFn screen_still_on) {
 static time_t g_cfg_mtime = 0;
 
 static void reload_config_if_changed() {
+    if (g_sd_off) return;
     struct stat st;
     time_t m = (stat(CONFIG_PATH, &st) == 0) ? st.st_mtime : 0;
     if (m == g_cfg_mtime) return;
@@ -490,6 +508,7 @@ static ClockMode clock_load() {
 }
 
 static void clock_save(ClockMode m) {
+    if (g_sd_off) return;
     FILE* f = fopen(CLOCK_PATH, "w");
     if (f) { fputs(m == CLOCK_TICK ? "tick\n" : "wall\n", f); fclose(f); }
 }
@@ -576,12 +595,17 @@ int main(int, char**) {
     log_open();
 
     log_print("==============================================\n");
-    log_print("  snapback v1.5  (%s %s)\n", __DATE__, __TIME__);
+    log_print("  snapback v%s  (%s %s)\n", SNAP_VERSION, __DATE__, __TIME__);
     log_print("  no power-module registration, single thread, btm not held\n");
     log_print("==============================================\n");
 
     reload_config_if_changed();
+#if defined(SNAP_TEST_NOLBL)
+    g_lbl_ok  = false;   // test build: lbl never opened
+    log_print("[test] lbl disabled: wake detected from the clock gap only\n");
+#else
     g_lbl_ok  = R_SUCCEEDED(lblInitialize());
+#endif
     g_clock   = clock_load();
     if (g_clock == CLOCK_TICK) log_print("[clock] Tick survives sleep (clock.txt): time service not used\n");
     else g_time_ok = R_SUCCEEDED(timeInitialize());
@@ -593,6 +617,10 @@ int main(int, char**) {
     g_screen = screen_is_on();
     if (g_screen) reconnect_burst("boot", g_max_retries > 0 ? g_max_retries : 3);
     g_screen = screen_is_on();
+#if defined(SNAP_TEST_NOSD)
+    log_print("[test] SD access off from now on (no log, status or config reload)\n");
+    g_sd_off = true;
+#endif
 
     u64 last_tick     = armGetSystemTick();
     u64 last_wall     = wall_sec();

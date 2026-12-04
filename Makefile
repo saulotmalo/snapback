@@ -20,7 +20,7 @@ LIBDIRS  := $(PORTLIBS) $(LIBNX)
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
 CXXFLAGS := -g -Wall -Wextra -O2 -ffunction-sections $(ARCH) \
-             -D__SWITCH__ -DSYSMODULE \
+             -D__SWITCH__ -DSYSMODULE $(EXTRA_DEFS) \
              $(foreach d,$(INCLUDES),-I$(CURDIR)/$(d)) \
              $(foreach d,$(LIBDIRS),-I$(d)/include) \
              -std=c++17 -fno-rtti -fno-exceptions
